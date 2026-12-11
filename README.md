@@ -5,6 +5,7 @@
 - **默认模式（必选）**：本地只监听 `127.0.0.1:8877`，通过 **Coder Ports（私有链接）** 或 **SSH 端口转发**访问。
 - **可选扩展 1**：公网访问域名（支持 Cloudflare 临时域名或你自己的永久域名）。
 - **可选扩展 2**：飞书机器人（私聊/群聊查卡 + 空转/失败/OOM/排队超时自动告警）。
+- **可选扩展 3**：AI Agent 提交 Job Skill（`skills/cluster-gpu-job`），提交前自动校验整机配卡/CPU 内存比例，启动后强制多点实测 `nvidia-smi` SM 利用率（显存柔性、防空转/防碎卡/防 OOM）。
 
 ---
 
@@ -169,7 +170,58 @@ python3 -m venv .venv
 
 ---
 
-## 五、常用运维命令与环境变量
+## 五、可选扩展 3：AI Agent 提交 Job Skill（`cluster-gpu-job`）
+
+本仓库内置了一套面向本集群（`kjobctl create slurm` + `kubectl`）的 Agent Skill：[skills/cluster-gpu-job/](skills/cluster-gpu-job/)，让 Antigravity / Codex / Claude Code 等 AI 编程助手在帮你写和提交 GPU Job 时，强制遵守以下门禁：
+
+- **整机 8 卡优先、不打碎节点、不挤占同机其他卡**：多卡任务尽量申请整机 8 卡（多节点必须满 8 卡/节点）；确需 1 卡或 4 卡时，严格按比例缩减 `--cpus-per-task` 和 `--mem`（`1 GPU`: `4–16` CPU / `64G–128G`；`4 GPU`: `16–32` CPU / `<= 256G`），绝不因 CPU/内存要太大把同机剩余卡堵死。
+- **SM 算力利用率硬门禁、显存不强求拉满**：启动并热身 2–4 分钟后强制连续 3 次采样 `nvidia-smi`——训练默认要求均 SM `≥ 85%`（单卡 `≥ 70%`），推理/评测均 SM `≥ 70%`（单卡 `≥ 50%`），严禁任何 `< 15%` 空转卡；显存不设硬下限，只在 `≥ 96%` 时预警 OOM 风险。
+- **提交前静态预检 + 失败秒级止损**：自动校验 `bash -n`、`#SBATCH` 配额、代理清理、Python 入口存在性与语法编译；不达标或崩溃的 Job 立即删除释放卡，且只操作台账中属于自己的 Job。
+
+### 1. 配置到你的 AI Agent（推荐使用软链接，后续 `git pull` 自动同步更新）
+
+先进入本仓库目录（例如 `cd ~/tools/cluster-dashboard` 或 `cd ~/tools/szs-gpu-monitor`），按你使用的客户端执行对应命令：
+
+- **Antigravity（全局生效，所有项目自动发现）**：
+  ```bash
+  mkdir -p ~/.gemini/config/skills
+  ln -sfn "$(pwd)/skills/cluster-gpu-job" ~/.gemini/config/skills/cluster-gpu-job
+  ```
+- **Codex（全局生效）**：
+  ```bash
+  mkdir -p ~/.codex/skills
+  ln -sfn "$(pwd)/skills/cluster-gpu-job" ~/.codex/skills/cluster-gpu-job
+  ```
+- **Claude Code（全局生效）**：
+  ```bash
+  mkdir -p ~/.claude/skills
+  ln -sfn "$(pwd)/skills/cluster-gpu-job" ~/.claude/skills/cluster-gpu-job
+  ```
+- **仅在单个项目内启用（团队共享，随项目 Git 分发）**：
+  ```bash
+  mkdir -p /path/to/your-project/.agents/skills
+  cp -R "$(pwd)/skills/cluster-gpu-job" /path/to/your-project/.agents/skills/cluster-gpu-job
+  ```
+
+> 配置完成后，新开对话（或重启客户端重新加载 skills）即可生效；也可在对话里直接点名“用 `cluster-gpu-job` skill 提交并验收这个任务”。
+
+### 2. 脱离 Agent 单独在终端使用（自带两个零依赖校验脚本）
+
+脚本会自动识别 `KUBE_USER_NAMESPACE` 或当前 `kubectl` 上下文命名空间，并自动清理代理环境变量：
+
+```bash
+# 提交前预检（检查 #SBATCH GPU/CPU/内存比例、bash 语法、日志目录、Python 入口）
+./skills/cluster-gpu-job/scripts/preflight_sbatch.sh /path/to/launch.sh [/path/to/worker.sh] [/path/to/config.yaml]
+
+# 启动热身后实测验收（默认连续采样 3 次、每次间隔 10s）
+./skills/cluster-gpu-job/scripts/audit_gpu_util.sh <job-name> --mode train --samples 3 --interval 10
+# 推理 / 编码 / 评测任务：
+./skills/cluster-gpu-job/scripts/audit_gpu_util.sh <job-name> --mode infer --samples 3 --interval 10
+```
+
+---
+
+## 六、常用运维命令与环境变量
 
 ```bash
 ./daemon.sh start      # 启动（幂等，已运行不会重复起）
@@ -193,7 +245,7 @@ python3 -m venv .venv
 
 ---
 
-## 六、更新与分享
+## 七、更新与分享
 
 - **后续更新**：在仓库目录执行 `git pull && ./daemon.sh restart` 即可，外置配置 `~/.local/state/cluster-dashboard/config.json` 与历史数据 `var/history.db` 均不受影响。
 - **分享给其他同事**：直接把本仓库地址发给对方，按「一、30 秒快速上手」在各自工作区运行即可。
@@ -202,11 +254,12 @@ python3 -m venv .venv
 
 ---
 
-## 七、目录结构与功能边界
+## 八、目录结构与功能边界
 
 - [server.py](server.py)：后端采集与 HTTP API（自动降频采样 + SQLite 历史持久化到 `var/history.db`）
 - `static/`：`index.html`、`app.js`、`style.css`（原生静态前端，支持 15m/1h 均载趋势、逐卡热度矩阵、Pod 日志抽屉、明暗主题）
 - [daemon.sh](daemon.sh)：基于 `tmux`（无 `tmux` 时回退 `nohup`）的守护进程与日志轮转脚本
 - [feishu_bot.py](feishu_bot.py)：可选飞书长连接机器人与告警引擎
 - [config.example.json](config.example.json)：可选配置模板
+- `skills/cluster-gpu-job/`：AI Agent 提交 GPU Job Skill（含 `SKILL.md`、踩坑手册 `references/failure_playbook.md`、预检脚本 `scripts/preflight_sbatch.sh` 与实测门禁脚本 `scripts/audit_gpu_util.sh`）
 - 更多细节参考 [docs/CLUSTER_GUIDE.md](docs/CLUSTER_GUIDE.md) 与 [docs/DESIGN.md](docs/DESIGN.md)
